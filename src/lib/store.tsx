@@ -1,6 +1,8 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
 import type { Session, User } from "@supabase/supabase-js";
+import { getShippingSettings, generateOrderShippingSlip } from "@/lib/shipping-settings.functions";
 
 export type Child = {
   id: string;
@@ -9,6 +11,8 @@ export type Child = {
   naissance: string;
   classe: string;
   section: string;
+  /** Année scolaire (format "AAAA/AAAA+1") pour laquelle la classe a été confirmée. "" = jamais. */
+  classe_confirmee_annee: string;
   taille: string;
   hauteur: string;
   tour: string;
@@ -79,6 +83,32 @@ export type ShippingChoice = {
   label?: string;
 };
 
+// Seule la blouse officielle a un stock par taille (table `blouse_stock`).
+const BLOUSE_PRODUCT_ID = "blouse-officielle";
+
+/** Tailles de blouse épuisées (remaining <= 0). null si le stock n'a pas pu être lu
+ * (erreur réseau, visiteur non connecté : la RLS réserve la lecture aux comptes). */
+async function fetchExhaustedBlouseSizes(): Promise<Set<string> | null> {
+  const { data, error } = await supabase.from("blouse_stock").select("size, remaining");
+  if (error || !data) return null;
+  return new Set(data.filter((r) => r.remaining <= 0).map((r) => r.size));
+}
+
+function isUnavailable(item: CartItem, exhausted: Set<string>): boolean {
+  return item.productId.split("::")[0] === BLOUSE_PRODUCT_ID && exhausted.has(item.size);
+}
+
+function notifyRemoved(removed: CartItem[]) {
+  if (removed.length === 0) return;
+  const list = removed.map((i) => `${i.name} (taille ${i.size})`).join(", ");
+  toast.warning(
+    removed.length > 1
+      ? `Ces articles ne sont plus disponibles et ont été retirés de votre panier : ${list}.`
+      : `Cet article n'est plus disponible et a été retiré de votre panier : ${list}.`,
+    { duration: 10000 },
+  );
+}
+
 const COLORS = [
   "from-primary/15 to-primary/5",
   "from-gold/25 to-gold/5",
@@ -93,6 +123,7 @@ function decorate(
     nom: string;
     naissance: string | null;
     classe: string | null;
+    classe_confirmee_annee?: string | null;
     section: string | null;
     taille: string | null;
     hauteur: string | null;
@@ -114,6 +145,7 @@ function decorate(
     nom: c.nom,
     naissance: c.naissance ?? "",
     classe: c.classe ?? "",
+    classe_confirmee_annee: c.classe_confirmee_annee ?? "",
     section: c.section ?? "",
     taille: c.taille ?? "",
     hauteur: c.hauteur ?? "",
@@ -156,6 +188,8 @@ type StoreCtx = {
   updateQty: (id: string, qty: number) => void;
   removeFromCart: (id: string) => void;
   clearCart: () => void;
+  /** Retire du panier les articles dont la taille n'est plus disponible ; renvoie les articles retirés. */
+  purgeUnavailableSizes: () => Promise<CartItem[]>;
   cartCount: number;
   checkout: (shipping: ShippingChoice) => Promise<{ orderId: string; orderNumber: string }>;
 };
@@ -188,7 +222,10 @@ export function StoreProvider({ children: kids }: { children: ReactNode }) {
   const [authLoading, setAuthLoading] = useState(true);
   const [childList, setChildList] = useState<Child[]>([]);
   const [parentList, setParentList] = useState<FamilyParent[]>([]);
-  const [cart, setCart] = useLocal<CartItem[]>("sjc.cart", []);
+  const [cart, setCart] = useState<CartItem[]>([]);
+  const [cartLoaded, setCartLoaded] = useState(false);
+  const cartRef = useRef<CartItem[]>(cart);
+  cartRef.current = cart;
   const [isAdmin, setIsAdmin] = useState(false);
   const [isApel, setIsApel] = useState(false);
 
@@ -245,14 +282,123 @@ export function StoreProvider({ children: kids }: { children: ReactNode }) {
     setIsApel(roles.includes("apel"));
   }, []);
 
+  const dbRowToItem = (r: any): CartItem => ({
+    id: r.id,
+    productId: r.product_id,
+    name: r.name,
+    ref: r.ref,
+    price: Number(r.price),
+    size: r.size,
+    qty: r.qty,
+    image: r.image ?? "",
+    childId: r.child_id ?? "",
+  });
+
+  const loadCart = useCallback(async (uid: string) => {
+    // Récupère le panier serveur
+    const { data: dbRows } = await supabase
+      .from("cart_items")
+      .select("*")
+      .eq("user_id", uid)
+      .order("created_at", { ascending: true });
+    const dbItems: CartItem[] = (dbRows ?? []).map(dbRowToItem);
+
+    // Fusionne avec un éventuel panier local (utilisateur non connecté avant)
+    let localItems: CartItem[] = [];
+    try {
+      const raw = typeof window !== "undefined" ? localStorage.getItem("sjc.cart") : null;
+      if (raw) localItems = JSON.parse(raw) as CartItem[];
+    } catch {}
+
+    if (localItems.length > 0) {
+      for (const li of localItems) {
+        const existing = dbItems.find(
+          (d) => d.productId === li.productId && d.size === li.size && d.childId === li.childId,
+        );
+        if (existing) {
+          const newQty = existing.qty + li.qty;
+          await supabase.from("cart_items").update({ qty: newQty }).eq("id", existing.id);
+          existing.qty = newQty;
+        } else {
+          const { data: inserted } = await supabase
+            .from("cart_items")
+            .insert({
+              user_id: uid,
+              product_id: li.productId,
+              name: li.name,
+              ref: li.ref,
+              price: li.price,
+              size: li.size,
+              qty: li.qty,
+              image: li.image ?? "",
+              child_id: li.childId || null,
+            })
+            .select()
+            .single();
+          if (inserted) dbItems.push(dbRowToItem(inserted));
+        }
+      }
+      try {
+        localStorage.removeItem("sjc.cart");
+      } catch {}
+    }
+
+    // Retire les tailles devenues indisponibles depuis l'ajout au panier.
+    const exhausted = await fetchExhaustedBlouseSizes();
+    const removed = exhausted ? dbItems.filter((i) => isUnavailable(i, exhausted)) : [];
+    if (removed.length > 0) {
+      await supabase
+        .from("cart_items")
+        .delete()
+        .in("id", removed.map((i) => i.id));
+      notifyRemoved(removed);
+    }
+
+    setCart(dbItems.filter((i) => !removed.includes(i)));
+    setCartLoaded(true);
+  }, []);
+
+  const purgeUnavailableSizes = useCallback(async (): Promise<CartItem[]> => {
+    const exhausted = await fetchExhaustedBlouseSizes();
+    if (!exhausted || exhausted.size === 0) return [];
+    const removed = cartRef.current.filter((i) => isUnavailable(i, exhausted));
+    if (removed.length === 0) return [];
+    const removedIds = new Set(removed.map((i) => i.id));
+    setCart((prev) => prev.filter((i) => !removedIds.has(i.id)));
+    if (user) {
+      const dbIds = removed.map((i) => i.id).filter((id) => !id.startsWith("tmp-"));
+      if (dbIds.length > 0) await supabase.from("cart_items").delete().in("id", dbIds);
+    }
+    notifyRemoved(removed);
+    return removed;
+  }, [user]);
+
   useEffect(() => {
     if (user) {
       loadProfile(user.id);
       loadChildren(user.id);
       loadParents(user.id);
       loadAdmin(user.id);
+      loadCart(user.id);
+    } else {
+      // Utilisateur déconnecté : charge le panier local s'il existe
+      try {
+        const raw = typeof window !== "undefined" ? localStorage.getItem("sjc.cart") : null;
+        setCart(raw ? (JSON.parse(raw) as CartItem[]) : []);
+      } catch {
+        setCart([]);
+      }
+      setCartLoaded(true);
     }
-  }, [user, loadProfile, loadChildren, loadParents, loadAdmin]);
+  }, [user, loadProfile, loadChildren, loadParents, loadAdmin, loadCart]);
+
+  // Persiste le panier en localStorage uniquement quand l'utilisateur n'est pas connecté.
+  useEffect(() => {
+    if (!cartLoaded || user) return;
+    try {
+      localStorage.setItem("sjc.cart", JSON.stringify(cart));
+    } catch {}
+  }, [cart, cartLoaded, user]);
 
   // Purge stale cart items whose child no longer exists (e.g. child deleted on
   // another device, or legacy items added before child selection was required).
@@ -260,10 +406,17 @@ export function StoreProvider({ children: kids }: { children: ReactNode }) {
     if (!user) return;
     const validIds = new Set(childList.map((c) => c.id));
     setCart((prev) => {
-      const next = prev.filter((i) => i.childId && validIds.has(i.childId));
-      return next.length === prev.length ? prev : next;
+      const stale = prev.filter((i) => !i.childId || !validIds.has(i.childId));
+      if (stale.length === 0) return prev;
+      // Supprime côté DB en arrière-plan
+      supabase
+        .from("cart_items")
+        .delete()
+        .in("id", stale.map((s) => s.id))
+        .then(() => {});
+      return prev.filter((i) => i.childId && validIds.has(i.childId));
     });
-  }, [user, childList, setCart]);
+  }, [user, childList]);
 
   const familyDisplayName = profile?.family_name || profile?.nom || "";
   const displayedChildren = childList.map((c) => {
@@ -304,6 +457,7 @@ export function StoreProvider({ children: kids }: { children: ReactNode }) {
             nom: c.nom,
             naissance: c.naissance || null,
             classe: c.classe || null,
+            classe_confirmee_annee: c.classe_confirmee_annee || null,
             section: c.section || null,
             taille: c.taille || null,
             hauteur: c.hauteur || null,
@@ -334,6 +488,9 @@ export function StoreProvider({ children: kids }: { children: ReactNode }) {
         if ("modele_blouse_2025" in dbPatch && !dbPatch.modele_blouse_2025) {
           dbPatch.modele_blouse_2025 = null;
         }
+        if ("classe_confirmee_annee" in dbPatch && !dbPatch.classe_confirmee_annee) {
+          dbPatch.classe_confirmee_annee = null;
+        }
         const { data, error } = await supabase.from("children").update(dbPatch).eq("id", id).select().single();
         if (error) throw error;
         if (data) setChildList((p) => p.map((c, i) => (c.id === id ? decorate(data as any, i) : c)));
@@ -343,6 +500,9 @@ export function StoreProvider({ children: kids }: { children: ReactNode }) {
         if (error) throw error;
         setChildList((p) => p.filter((c) => c.id !== id));
         setCart((p) => p.filter((i) => i.childId !== id));
+        if (user) {
+          await supabase.from("cart_items").delete().eq("user_id", user.id).eq("child_id", id);
+        }
       },
 
       parents: parentList,
@@ -354,7 +514,7 @@ export function StoreProvider({ children: kids }: { children: ReactNode }) {
           .insert({
             user_id: user.id,
             role: p.role || (position === 0 ? "Mère" : "Père"),
-            civilite: p.civilite || "Mme",
+            civilite: p.civilite || "Madame",
             prenom: p.prenom || "",
             nom: p.nom || "",
             email: p.email || null,
@@ -436,43 +596,111 @@ export function StoreProvider({ children: kids }: { children: ReactNode }) {
 
       cart,
       addToCart: (item) => {
-        setCart((prev) => {
-          const existing = prev.find(
-            (i) => i.productId === item.productId && i.size === item.size && i.childId === item.childId,
-          );
-          if (existing) return prev.map((i) => (i.id === existing.id ? { ...i, qty: i.qty + item.qty } : i));
-          return [...prev, { ...item, id: `${item.productId}-${item.size}-${item.childId}-${Date.now()}` }];
-        });
+        const existing = cart.find(
+          (i) => i.productId === item.productId && i.size === item.size && i.childId === item.childId,
+        );
+        if (existing) {
+          const newQty = existing.qty + item.qty;
+          setCart((prev) => prev.map((i) => (i.id === existing.id ? { ...i, qty: newQty } : i)));
+          if (user) {
+            supabase.from("cart_items").update({ qty: newQty }).eq("id", existing.id).then(() => {});
+          }
+          return;
+        }
+        const tempId = `tmp-${item.productId}-${item.size}-${item.childId}-${Date.now()}`;
+        const newItem: CartItem = { ...item, id: tempId };
+        setCart((prev) => [...prev, newItem]);
+        if (user) {
+          supabase
+            .from("cart_items")
+            .insert({
+              user_id: user.id,
+              product_id: item.productId,
+              name: item.name,
+              ref: item.ref,
+              price: item.price,
+              size: item.size,
+              qty: item.qty,
+              image: item.image ?? "",
+              child_id: item.childId || null,
+            })
+            .select()
+            .single()
+            .then(({ data }) => {
+              if (data) {
+                const real = dbRowToItem(data);
+                setCart((prev) => prev.map((i) => (i.id === tempId ? real : i)));
+              }
+            });
+        }
       },
-      updateQty: (id, qty) =>
-        setCart((prev) =>
-          qty <= 0 ? prev.filter((i) => i.id !== id) : prev.map((i) => (i.id === id ? { ...i, qty } : i)),
-        ),
-      removeFromCart: (id) => setCart((prev) => prev.filter((i) => i.id !== id)),
-      clearCart: () => setCart([]),
+      updateQty: (id, qty) => {
+        if (qty <= 0) {
+          setCart((prev) => prev.filter((i) => i.id !== id));
+          if (user) supabase.from("cart_items").delete().eq("id", id).then(() => {});
+        } else {
+          setCart((prev) => prev.map((i) => (i.id === id ? { ...i, qty } : i)));
+          if (user) supabase.from("cart_items").update({ qty }).eq("id", id).then(() => {});
+        }
+      },
+      removeFromCart: (id) => {
+        setCart((prev) => prev.filter((i) => i.id !== id));
+        if (user) supabase.from("cart_items").delete().eq("id", id).then(() => {});
+      },
+      clearCart: () => {
+        setCart([]);
+        if (user) supabase.from("cart_items").delete().eq("user_id", user.id).then(() => {});
+      },
+      purgeUnavailableSizes,
       cartCount: cart.reduce((s, i) => s + i.qty, 0),
       checkout: async (shipping) => {
         if (!user || !profile) throw new Error("Non connecté");
         if (cart.length === 0) throw new Error("Panier vide");
-        const total = cart.reduce((s, i) => s + i.qty * i.price, 0);
+        // Le stock a pu changer depuis l'ouverture du panier : on revérifie juste avant de créer
+        // la commande et on s'arrête si des articles ont été retirés, pour que la famille revoie
+        // son panier et le total avant de payer.
+        const removed = await purgeUnavailableSizes();
+        if (removed.length > 0) {
+          throw new Error("Votre panier a été mis à jour : vérifiez-le avant de valider à nouveau.");
+        }
+        const subtotal = cart.reduce((s, i) => s + i.qty * i.price, 0);
+
+        const settings = await getShippingSettings();
+        const deadline = settings.group_order_deadline ? new Date(settings.group_order_deadline) : null;
+        const isIndividual = !!deadline && Date.now() > deadline.getTime();
+        const shippingFee = isIndividual ? settings.individual_shipping_fee : 0;
+        const total = subtotal + shippingFee;
+
+        // Après la date limite, le retrait à l'établissement n'est plus proposé : on ignore
+        // toute sélection "pickup" encore envoyée par un client dont l'UI n'a pas eu le temps
+        // de se mettre à jour, et on exige une adresse de livraison à domicile.
+        const mode = isIndividual ? "home" : shipping.mode;
+        if (isIndividual && (!shipping.address || !shipping.postal || !shipping.city)) {
+          throw new Error(
+            "La commande groupée est terminée : une adresse de livraison à domicile est requise.",
+          );
+        }
+
         const { data: order, error: oErr } = await supabase
           .from("orders")
           .insert({
             user_id: user.id,
             status: "En attente paiement",
             total_amount: total,
+            delivery_type: isIndividual ? "individual" : "grouped",
+            shipping_fee: shippingFee,
             family_civilite: profile.civilite,
             family_nom: profile.nom,
             family_prenom: profile.prenom,
             family_email: profile.email,
             family_telephone: profile.telephone,
-            shipping_mode: shipping.mode,
+            shipping_mode: mode,
             shipping_label: shipping.label ?? null,
             shipping_recipient: shipping.recipient ?? null,
             shipping_address: shipping.address ?? null,
             shipping_postal: shipping.postal ?? null,
             shipping_city: shipping.city ?? null,
-          })
+          } as any)
           .select()
           .single();
         if (oErr) throw oErr;
@@ -499,6 +727,10 @@ export function StoreProvider({ children: kids }: { children: ReactNode }) {
         const { error: iErr } = await supabase.from("order_items").insert(items);
         if (iErr) throw iErr;
         setCart([]);
+        await supabase.from("cart_items").delete().eq("user_id", user.id);
+        if (isIndividual) {
+          generateOrderShippingSlip({ data: { orderId: order.id } }).catch(() => {});
+        }
         return { orderId: order.id, orderNumber: order.order_number };
       },
     }),
@@ -515,6 +747,7 @@ export function StoreProvider({ children: kids }: { children: ReactNode }) {
       cart,
       setCart,
       loadProfile,
+      purgeUnavailableSizes,
     ],
   );
 
