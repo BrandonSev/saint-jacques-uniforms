@@ -1,6 +1,7 @@
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import { buildOrderInvoicePdf } from "@/server/orderInvoicePdf.server";
 import { buildDeliveryLabel } from "@/lib/batchDelivery";
+import { pickBillingAddress } from "@/lib/familyAddress";
 
 export type GenerateInvoiceResult =
   | { ok: true; invoiceNumber: string; invoiceId: string }
@@ -33,14 +34,18 @@ export async function generateInvoiceForOrder(orderId: string): Promise<Generate
     invoice_id: string;
   };
 
-  // Coordonnées du client : profil de la famille (adresse, téléphone) — la commande ne stocke que le nom,
-  // l'e-mail et le téléphone au moment de l'achat. Une éventuelle saisie manuelle historique
+  // Coordonnées du client — la commande ne stocke que le nom, l'e-mail et le téléphone au moment de
+  // l'achat. Adresse : membre principal de la famille (page Famille), sinon profil (adresse
+  // d'inscription, jamais mise à jour ensuite). Une éventuelle saisie manuelle historique
   // (table order_billing, ancien formulaire « Facturation ») reste prioritaire.
-  const { data: profile } = await supabaseAdmin
-    .from("profiles")
-    .select("adresse, code_postal, ville, telephone")
-    .eq("id", order.user_id)
-    .maybeSingle();
+  const [{ data: profile }, { data: familyParents }] = await Promise.all([
+    supabaseAdmin.from("profiles").select("adresse, code_postal, ville, telephone").eq("id", order.user_id).maybeSingle(),
+    supabaseAdmin
+      .from("family_parents")
+      .select("id, adresse, code_postal, ville, is_primary, position")
+      .eq("user_id", order.user_id),
+  ]);
+  const familyAddress = pickBillingAddress(familyParents ?? [], profile);
   // Cast : table ajoutée par la migration 20260730130127, types Supabase pas encore régénérés.
   const { data: legacyBilling } = await (supabaseAdmin.from as any)("order_billing")
     .select("billing_name, billing_address, billing_postal, billing_city")
@@ -48,9 +53,9 @@ export async function generateInvoiceForOrder(orderId: string): Promise<Generate
     .maybeSingle();
   const billing = {
     name: legacyBilling?.billing_name ?? null,
-    address: legacyBilling?.billing_address ?? profile?.adresse ?? null,
-    postal: legacyBilling?.billing_postal ?? profile?.code_postal ?? null,
-    city: legacyBilling?.billing_city ?? profile?.ville ?? null,
+    address: legacyBilling?.billing_address ?? familyAddress?.address ?? null,
+    postal: legacyBilling?.billing_postal ?? familyAddress?.postal ?? null,
+    city: legacyBilling?.billing_city ?? familyAddress?.city ?? null,
   };
 
   // Cast : colonnes de livraison ajoutées par la migration 20260803120000, types Supabase pas encore régénérés.

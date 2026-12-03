@@ -12,6 +12,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { PageWatermark } from "@/components/PageWatermark";
 import { BackToSchoolAlert } from "@/components/BackToSchoolAlert";
 import { formatCivilite } from "@/lib/utils";
+import { buildDeliveryAddresses } from "@/lib/familyAddress";
 import {
   filterDeliveryOptions,
   getInitialDeliveryOptions,
@@ -331,52 +332,9 @@ function ConfirmModal({
   onClose: () => void;
   onConfirm: (shipping: ShippingChoice) => void;
 }) {
-  // Construit la liste des adresses disponibles
-  type AddressOption = { id: string; label: string; recipient: string; address: string; postal: string; city: string };
-  const addresses: AddressOption[] = [];
-  if (profile?.adresse && profile?.code_postal && profile?.ville) {
-    addresses.push({
-      id: "profile",
-      label: "Adresse principale",
-      recipient: `${formatCivilite(profile.civilite)} ${profile.prenom} ${profile.nom}`.trim(),
-      address: profile.adresse,
-      postal: profile.code_postal,
-      city: profile.ville,
-    });
-  }
-  parents.forEach((p) => {
-    // Adresse principale du parent
-    if (p.adresse && p.code_postal && p.ville) {
-      addresses.push({
-        id: `parent-${p.id}`,
-        label: p.role || "Parent",
-        recipient: `${formatCivilite(p.civilite)} ${p.prenom} ${p.nom}`.trim(),
-        address: p.adresse,
-        postal: p.code_postal,
-        city: p.ville,
-      });
-    }
-    // Adresse alternative de livraison
-    if (p.has_alt_shipping && p.shipping_adresse && p.shipping_code_postal && p.shipping_ville) {
-      addresses.push({
-        id: `parent-${p.id}-alt`,
-        label: p.shipping_label || "Autre adresse",
-        recipient: `${formatCivilite(p.civilite)} ${p.prenom} ${p.nom}`.trim(),
-        address: p.shipping_adresse,
-        postal: p.shipping_code_postal,
-        city: p.shipping_ville,
-      });
-    }
-  });
-
-  // Dédoublonnage simple par adresse complète
-  const seen = new Set<string>();
-  const uniqueAddresses = addresses.filter((a) => {
-    const k = `${a.address}|${a.postal}|${a.city}`;
-    if (seen.has(k)) return false;
-    seen.add(k);
-    return true;
-  });
+  // Adresses des membres de la famille (page Famille) ; l'adresse saisie à l'inscription
+  // n'est proposée que si aucun membre n'a d'adresse complète.
+  const uniqueAddresses = buildDeliveryAddresses(parents, profile, formatCivilite);
 
   const homeOption = deliveryOptions.find((d) => d.code === "home");
   const pickupOption = deliveryOptions.find((d) => d.code === "pickup");
@@ -385,6 +343,11 @@ function ConfirmModal({
   const [mode, setMode] = useState<"home" | "pickup">(initialMode);
   const [selectedAddrId, setSelectedAddrId] = useState<string>(uniqueAddresses[0]?.id ?? "");
   const selected = uniqueAddresses.find((a) => a.id === selectedAddrId);
+
+  // Ce qui empêche de payer, affiché sous le bouton grisé (l'adresse d'abord : cocher la case
+  // ne suffirait pas).
+  const blockingReason: "address" | "confirm" | null =
+    mode === "home" && uniqueAddresses.length === 0 ? "address" : !sizeConfirmed ? "confirm" : null;
 
   const handleConfirm = () => {
     if (mode === "home") {
@@ -647,7 +610,7 @@ function ConfirmModal({
               <button
                 type="button"
                 onClick={handleConfirm}
-                disabled={!sizeConfirmed || processing || (mode === "home" && uniqueAddresses.length === 0)}
+                disabled={!!blockingReason || processing}
                 className="h-10 rounded-lg bg-primary px-5 text-sm font-semibold text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {processing ? (
@@ -656,6 +619,21 @@ function ConfirmModal({
               </button>
             </div>
           </div>
+          {blockingReason && !processing && (
+            <p role="status" className="mt-2 text-right text-xs font-medium text-amber-800">
+              {blockingReason === "address" ? (
+                <>
+                  Pour payer, ajoutez une adresse de livraison sur la page{" "}
+                  <Link to="/famille" className="font-semibold underline">
+                    Famille
+                  </Link>
+                  , puis revenez à votre panier.
+                </>
+              ) : (
+                "Pour payer, cochez d'abord la case de confirmation ci-dessus."
+              )}
+            </p>
+          )}
         </footer>
       </div>
     </div>

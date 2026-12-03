@@ -5,6 +5,7 @@ import { withSupabaseAuth } from "@/integrations/supabase/supabase-auth-middlewa
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import { createPayplugPayment, fetchPayplugPayment } from "@/server/payplug.server";
 import { getRequestHost } from "@tanstack/react-start/server";
+import { pickBillingAddress } from "@/lib/familyAddress";
 
 function appBaseUrl() {
   // Privilégie l'URL publiée si disponible, sinon la host courante
@@ -85,16 +86,20 @@ export const createOrderPayment = createServerFn({ method: "POST" })
       country: "FR",
     };
 
-    // Récupère l'adresse de facturation depuis le profil de l'utilisateur
-    const { data: profile } = await supabase
-      .from("profiles")
-      .select("adresse, code_postal, ville")
-      .eq("id", userId)
-      .maybeSingle();
+    // Adresse de facturation : membre principal de la famille (page Famille), sinon profil
+    // (adresse d'inscription, jamais mise à jour ensuite).
+    const [{ data: profile }, { data: familyParents }] = await Promise.all([
+      supabase.from("profiles").select("adresse, code_postal, ville").eq("id", userId).maybeSingle(),
+      supabase
+        .from("family_parents")
+        .select("id, adresse, code_postal, ville, is_primary, position")
+        .eq("user_id", userId),
+    ]);
+    const familyBilling = pickBillingAddress(familyParents ?? [], profile);
     const billing = {
-      address1: profile?.adresse || order.shipping_address || ESTABLISHMENT.address1,
-      city: profile?.ville || order.shipping_city || ESTABLISHMENT.city,
-      postcode: profile?.code_postal || order.shipping_postal || ESTABLISHMENT.postcode,
+      address1: familyBilling?.address || order.shipping_address || ESTABLISHMENT.address1,
+      city: familyBilling?.city || order.shipping_city || ESTABLISHMENT.city,
+      postcode: familyBilling?.postal || order.shipping_postal || ESTABLISHMENT.postcode,
       country: "FR",
     };
 

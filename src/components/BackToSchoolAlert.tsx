@@ -40,6 +40,9 @@ export function BackToSchoolBanner() {
  * (boutique, fiche produit, panier).
  */
 export function BackToSchoolAlert({ className = "" }: { className?: string }) {
+  // Une fois la date limite passée, ce message laissait croire que les commandes étaient
+  // fermées : on ne l'affiche plus.
+  if (daysUntilDeadline() === 0) return null;
   return (
     <div
       role="alert"
