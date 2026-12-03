@@ -11,10 +11,14 @@ describe("buildDeliveryAddresses", () => {
     expect(res.map((a) => a.address)).toEqual(["2 nouvelle rue"]);
   });
 
-  it("retombe sur l'adresse d'inscription si aucun membre n'a d'adresse complète", () => {
-    const parents = [{ id: "a", adresse: "", code_postal: "40100", ville: "Dax" }];
-    const res = buildDeliveryAddresses(parents, profile, civ);
+  it("retombe sur l'adresse d'inscription si la famille n'a aucun membre", () => {
+    const res = buildDeliveryAddresses([], profile, civ);
     expect(res.map((a) => a.id)).toEqual(["profile"]);
+  });
+
+  it("ne réaffiche pas l'adresse d'inscription quand le membre a effacé la sienne", () => {
+    const parents = [{ id: "a", adresse: "", code_postal: "", ville: "" }];
+    expect(buildDeliveryAddresses(parents, profile, civ)).toEqual([]);
   });
 
   it("aucune adresse si ni membre ni profil n'en ont", () => {
@@ -59,8 +63,9 @@ describe("pickBillingAddress", () => {
     expect(pickBillingAddress(parents, profile)).toEqual({ address: "1 rue A", postal: "1", city: "A" });
   });
 
-  it("retombe sur le profil puis sur null", () => {
+  it("retombe sur le profil seulement sans membre, sinon null", () => {
     expect(pickBillingAddress([], profile)?.address).toBe("1 ancienne rue");
     expect(pickBillingAddress([], null)).toBeNull();
+    expect(pickBillingAddress([{ id: "a", adresse: null }], profile)).toBeNull();
   });
 });

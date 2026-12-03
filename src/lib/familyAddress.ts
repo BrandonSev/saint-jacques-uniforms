@@ -3,7 +3,7 @@
  *
  * Source de vérité : les membres de la famille (table `family_parents`), que la famille modifie
  * sur la page Famille. L'adresse du profil (`profiles`) n'est saisie qu'à l'inscription et n'est
- * jamais mise à jour ensuite : elle ne sert que de repli quand aucun membre n'a d'adresse complète.
+ * jamais mise à jour ensuite : elle ne sert que de repli quand la famille n'a encore aucun membre.
  */
 
 export type AddressFields = {
@@ -60,7 +60,7 @@ function recipientOf(p: { civilite?: string | null; prenom?: string | null; nom?
 /**
  * Adresses de livraison proposées au panier, la première étant sélectionnée par défaut :
  * celles des membres de la famille (le membre « adresse de livraison par défaut » en premier),
- * sinon l'adresse du profil. Dédoublonnées par adresse complète.
+ * ou l'adresse du profil si la famille n'a aucun membre. Dédoublonnées par adresse complète.
  */
 export function buildDeliveryAddresses(
   parents: ParentAddressSource[],
@@ -96,7 +96,9 @@ export function buildDeliveryAddresses(
     }
   }
 
-  if (out.length === 0 && profile && isComplete(profile)) {
+  // Repli sur l'adresse d'inscription seulement si la famille n'a encore aucun membre : dès qu'elle
+  // gère ses membres sur la page Famille, une adresse qu'elle y a effacée ne doit pas réapparaître.
+  if (parents.length === 0 && profile && isComplete(profile)) {
     out.push({
       id: "profile",
       label: "Adresse principale",
@@ -118,7 +120,7 @@ export function buildDeliveryAddresses(
 
 /**
  * Adresse de facturation de la famille : celle du membre principal (sinon le premier membre
- * ayant une adresse complète), sinon celle du profil. null si aucune n'est complète.
+ * ayant une adresse complète), ou celle du profil si la famille n'a aucun membre. null sinon.
  */
 export function pickBillingAddress(
   parents: ParentAddressSource[],
@@ -127,7 +129,9 @@ export function pickBillingAddress(
   const ordered = [...parents].sort(
     (a, b) => Number(!!b.is_primary) - Number(!!a.is_primary) || byPosition(a, b),
   );
-  const src = ordered.find(isComplete) ?? (profile && isComplete(profile) ? profile : null);
+  // Même règle que pour la livraison : le profil ne sert que si la famille n'a aucun membre.
+  const src =
+    parents.length > 0 ? ordered.find(isComplete) : profile && isComplete(profile) ? profile : null;
   if (!src || !isComplete(src)) return null;
   return { address: src.adresse.trim(), postal: src.code_postal.trim(), city: src.ville.trim() };
 }
